@@ -1,0 +1,5 @@
+vkbottle
+aiosqlite
+openpyxl
+apscheduler
+pytz
