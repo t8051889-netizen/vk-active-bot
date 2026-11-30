@@ -58,7 +58,7 @@ USER_TOKEN = os.getenv("USER_TOKEN")
 # Ваш цифровой ID ВКонтакте (можно добавить других админов через запятую)
 SUPER_ADMINS = [524426501]
 
-# ID бесед
+# ID бесед (узнать можно из ссылки vk.ru/im/convo/20000000XX или командой !айди в чате)
 SOURCE_CHAT_PEER_ID = 2000000015   # 1. Чат, откуда бот собирает ссылки на посты и клипы
 MEMBERS_CHAT_PEER_ID = 2000000015  # 2. Чат, откуда синхронизируется список участников
 ADMIN_CHAT_PEER_ID = 2000000016    # 3. Закрытый админ-чат для плановых отчётов (Ср и Вс в 21:00)
@@ -168,8 +168,8 @@ async def resolve_user_id(raw_str: str) -> int | None:
 
 async def get_target_members() -> List[Dict]:
     """
-    Собирает список участников из MEMBERS_CHAT_PEER_ID + extra_users минус excluded_users.
-    Администраторы и создатель чата (is_admin / is_owner) автоматически исключаются из проверки.
+    Собирает список участников из MEMBERS_CHAT_PEER_ID (исключая админов и создателя беседы)
+    + extra_users минус excluded_users.
     """
     member_ids: Set[int] = set()
     chat_admins: Set[int] = set()
@@ -383,8 +383,8 @@ async def generate_and_send_report(report_title: str, target_dates: List[str], d
     excel_buffer = io.BytesIO()
     wb.save(excel_buffer)
     excel_bytes = excel_buffer.getvalue()
-    filename = f"otchet_{target_dates[-1]}.xlsx"
 
+    filename = f"otchet_{target_dates[-1]}.xlsx"
     attachment = await doc_uploader.upload(
         title=filename,
         file_source=excel_bytes,
@@ -398,7 +398,6 @@ async def generate_and_send_report(report_title: str, target_dates: List[str], d
         f"⚠️ Не выполнили полную норму (лайк + комм от {MIN_COMMENT_WORDS} слов):\n"
         + ("\n".join(debtors) if debtors else "🎉 Все участники выполнили норму на 100%!")
     )
-
     if len(text_report) > 3800:
         text_report = text_report[:3750] + "\n... (полный список смотрите в Excel-таблице)"
 
@@ -434,139 +433,7 @@ async def scheduled_report_sunday(dest_id: int = ADMIN_CHAT_PEER_ID):
 
 
 # ==============================================================================
-# ОБРАБОТКА КОМАНД АДМИНИСТРАТОРА (РАБОТАЕТ И В ЛИЧКЕ, И В АДМИН-ЧАТЕ)
-# ==============================================================================
-async def process_admin_command(message: Message) -> bool:
-    """
-    Обрабатывает команды управления от SUPER_ADMINS.
-    Возвращает True, если сообщение было распознано как команда.
-    """
-    user_id = message.from_id
-    peer_id = message.peer_id
-    is_private = (peer_id == user_id)
-    is_admin_chat = (ADMIN_CHAT_PEER_ID != 0 and peer_id == ADMIN_CHAT_PEER_ID)
-
-    if user_id not in SUPER_ADMINS or (not is_private and not is_admin_chat):
-        return False
-
-    # Убираем возможное упоминание бота в чате вида [club123|@bot]
-    raw_text = re.sub(r"^\[(?:club|public)\d+\|[^\]]+\]\s*,?\s*", "", (message.text or "").strip())
-    lower_text = raw_text.lower()
-
-    if lower_text in ("!команды", "!помощь", "помощь", "команды", "/help"):
-        await message.answer(
-            "🛠 Команды управления ботом аналитики (в личке или админ-чате):\n\n"
-            "1️⃣ !отчет — сформировать отчёт за текущую неделю (с Пн по сегодня)\n"
-            "2️⃣ !отчет сегодня — внеочередной отчёт только за сегодняшний день\n"
-            "3️⃣ !отчет 1 — сформировать Отчёт №1 (Пн-Вт)\n"
-            "4️⃣ !отчет 2 — сформировать Отчёт №2 (Чт-Сб)\n"
-            "5️⃣ !список — показать актуальный список проверяемых участников\n"
-            "6️⃣ !исключить [ссылка или ID] — добавить человека в исключения\n"
-            "7️⃣ !вернуть [ссылка или ID] — убрать человека из исключений\n"
-            "8️⃣ !исключения — показать список всех исключённых людей\n"
-            "9️⃣ !добавить [ссылка или ID] — вручную добавить человека в проверку\n"
-            "🔟 !посты — посмотреть, сколько постов и клипов собрано по дням"
-        )
-        return True
-
-    if lower_text == "!список":
-        members = await get_target_members()
-        if not members:
-            await message.answer("Список проверяемых участников пока пуст.")
-            return True
-        lines = [f"{i}. [id{m['id']}|{m['name']}] (id{m['id']})" for i, m in enumerate(members, 1)]
-        msg_text = f"👥 Проверяемых участников (без админов и исключений): {len(members)}\n\n" + "\n".join(lines)
-        await message.answer(msg_text[:4000])
-        return True
-
-    if lower_text == "!исключения":
-        cursor = await db_conn.execute("SELECT user_id FROM excluded_users")
-        rows = await cursor.fetchall()
-        if not rows:
-            await message.answer("Список исключений пуст.")
-            return True
-        ids = [r[0] for r in rows]
-        users = await bot.api.users.get(user_ids=ids)
-        lines = [f"• [id{u.id}|{u.first_name} {u.last_name}] (id{u.id})" for u in users]
-        await message.answer("🚫 Исключены из проверки:\n\n" + "\n".join(lines))
-        return True
-
-    if lower_text.startswith("!исключить "):
-        arg = raw_text.split(maxsplit=1)[1]
-        target_id = await resolve_user_id(arg)
-        if not target_id:
-            await message.answer("❌ Не удалось распознать пользователя. Укажите ссылку вида vk.ru/id... или цифровой ID.")
-            return True
-        await db_conn.execute("INSERT OR IGNORE INTO excluded_users (user_id) VALUES (?)", (target_id,))
-        await db_conn.commit()
-        await message.answer(f"✅ Пользователь [id{target_id}|id{target_id}] добавлен в исключения.")
-        return True
-
-    if lower_text.startswith("!вернуть "):
-        arg = raw_text.split(maxsplit=1)[1]
-        target_id = await resolve_user_id(arg)
-        if not target_id:
-            await message.answer("❌ Не удалось распознать пользователя.")
-            return True
-        await db_conn.execute("DELETE FROM excluded_users WHERE user_id = ?", (target_id,))
-        await db_conn.commit()
-        await message.answer(f"✅ Пользователь [id{target_id}|id{target_id}] возвращён в список проверок.")
-        return True
-
-    if lower_text.startswith("!добавить "):
-        arg = raw_text.split(maxsplit=1)[1]
-        target_id = await resolve_user_id(arg)
-        if not target_id:
-            await message.answer("❌ Не удалось распознать пользователя.")
-            return True
-        await db_conn.execute("INSERT OR IGNORE INTO extra_users (user_id) VALUES (?)", (target_id,))
-        await db_conn.commit()
-        await message.answer(f"✅ Пользователь [id{target_id}|id{target_id}] добавлен в список проверок.")
-        return True
-
-    if lower_text == "!посты":
-        now_msk = datetime.datetime.now(TIMEZONE)
-        week_ago = (now_msk - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
-        cursor = await db_conn.execute(
-            "SELECT date_msk, COUNT(*) FROM collected_posts WHERE date_msk >= ? GROUP BY date_msk ORDER BY date_msk ASC",
-            (week_ago,),
-        )
-        rows = await cursor.fetchall()
-        if not rows:
-            await message.answer("За последние 7 дней публикаций не собрано.")
-            return True
-        lines = [f"📅 {d}: {cnt} шт." for d, cnt in rows]
-        await message.answer("📥 Собранные публикации (посты + клипы) по дням:\n\n" + "\n".join(lines))
-        return True
-
-    if lower_text == "!отчет":
-        now_msk = datetime.datetime.now(TIMEZONE)
-        days_since_monday = now_msk.weekday()
-        week_dates = [
-            (now_msk - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
-            for i in range(days_since_monday, -1, -1)
-        ]
-        await generate_and_send_report("Внеочередной отчёт за текущую неделю", week_dates, peer_id)
-        return True
-
-    if lower_text == "!отчет сегодня":
-        today = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d")
-        await generate_and_send_report("Внеочередной отчёт за сегодня", [today], peer_id)
-        return True
-
-    if lower_text == "!отчет 1":
-        await scheduled_report_wednesday(dest_id=peer_id)
-        return True
-
-    if lower_text == "!отчет 2":
-        await scheduled_report_sunday(dest_id=peer_id)
-        return True
-
-    return False
-
-
-# ==============================================================================
-# ЕДИНЫЙ ОБРАБОТЧИК ВСЕХ СООБЩЕНИЙ (ЛИЧНЫЕ + ЧАТЫ)
+# ЕДИНЫЙ ОБРАБОТЧИК СООБЩЕНИЙ (ЛИЧКА, АДМИН-ЧАТ И СБОР ССЫЛОК ИЗ РАБОЧЕГО ЧАТА)
 # ==============================================================================
 @bot.on.message()
 async def handle_all_messages(message: Message):
@@ -574,19 +441,130 @@ async def handle_all_messages(message: Message):
         return
 
     text = (message.text or "").strip()
+    lower_text = text.lower()
     peer_id = message.peer_id
     user_id = message.from_id
 
-    # 1. Команда !айди в любом чате для супер-админа
-    if "!айди" in text.lower() and user_id in SUPER_ADMINS:
-        await message.answer(f"🆔 ID этого диалога (peer_id): {peer_id}")
+    is_private = (peer_id == user_id)
+    is_admin_chat = (ADMIN_CHAT_PEER_ID != 0 and peer_id == ADMIN_CHAT_PEER_ID)
+
+    # 1. КОМАНДА !айди ДЛЯ СУПЕР-АДМИНОВ В ЛЮБОМ ЧАТЕ
+    if "!айди" in lower_text and user_id in SUPER_ADMINS:
+        await message.answer(f"🆔 ID этого чата (peer_id): {peer_id}")
         return
 
-    # 2. Команды управления (в личке с ботом или в закрытом админ-чате)
-    if await process_admin_command(message):
-        return
+    # 2. АДМИН-КОМАНДЫ В ЛИЧКЕ С БОТОМ ИЛИ В ЗАКРЫТОМ АДМИН-ЧАТЕ
+    if user_id in SUPER_ADMINS and (is_private or is_admin_chat):
+        if lower_text in ("!команды", "!помощь", "помощь", "команды", "/help"):
+            await message.answer(
+                "🛠 Команды управления ботом аналитики (работают в личке и в админ-чате):\n\n"
+                "1️⃣ !отчет — сформировать отчёт за текущую неделю (с Пн по сегодня)\n"
+                "2️⃣ !отчет сегодня — внеочередной отчёт только за сегодняшний день\n"
+                "3️⃣ !отчет 1 — сформировать Отчёт №1 (Пн-Вт)\n"
+                "4️⃣ !отчет 2 — сформировать Отчёт №2 (Чт-Сб)\n"
+                "5️⃣ !список — показать актуальный список проверяемых участников\n"
+                "6️⃣ !исключить [ссылка или ID] — добавить человека в исключения\n"
+                "7️⃣ !вернуть [ссылка или ID] — убрать человека из исключений\n"
+                "8️⃣ !исключения — показать список всех исключённых людей\n"
+                "9️⃣ !добавить [ссылка или ID] — вручную добавить человека в проверку\n"
+                "🔟 !посты — посмотреть, сколько постов и клипов собрано по дням"
+            )
+            return
 
-    # 3. Сбор ссылок на посты и клипы из целевого чата SOURCE_CHAT_PEER_ID
+        if lower_text == "!список":
+            members = await get_target_members()
+            if not members:
+                await message.answer("Список проверяемых участников пока пуст.")
+                return
+            lines = [f"{i}. [id{m['id']}|{m['name']}] (id{m['id']})" for i, m in enumerate(members, 1)]
+            msg_text = f"👥 Проверяемых участников: {len(members)}\n\n" + "\n".join(lines)
+            await message.answer(msg_text[:4000])
+            return
+
+        if lower_text == "!исключения":
+            cursor = await db_conn.execute("SELECT user_id FROM excluded_users")
+            rows = await cursor.fetchall()
+            if not rows:
+                await message.answer("Список исключений пуст.")
+                return
+            ids = [r[0] for r in rows]
+            users = await bot.api.users.get(user_ids=ids)
+            lines = [f"• [id{u.id}|{u.first_name} {u.last_name}] (id{u.id})" for u in users]
+            await message.answer("🚫 Исключены из проверки:\n\n" + "\n".join(lines))
+            return
+
+        if lower_text.startswith("!исключить "):
+            arg = text.split(maxsplit=1)[1]
+            target_id = await resolve_user_id(arg)
+            if not target_id:
+                await message.answer("❌ Не удалось распознать пользователя. Укажите ссылку вида vk.ru/id... или цифровой ID.")
+                return
+            await db_conn.execute("INSERT OR IGNORE INTO excluded_users (user_id) VALUES (?)", (target_id,))
+            await db_conn.commit()
+            await message.answer(f"✅ Пользователь [id{target_id}|id{target_id}] добавлен в исключения.")
+            return
+
+        if lower_text.startswith("!вернуть "):
+            arg = text.split(maxsplit=1)[1]
+            target_id = await resolve_user_id(arg)
+            if not target_id:
+                await message.answer("❌ Не удалось распознать пользователя.")
+                return
+            await db_conn.execute("DELETE FROM excluded_users WHERE user_id = ?", (target_id,))
+            await db_conn.commit()
+            await message.answer(f"✅ Пользователь [id{target_id}|id{target_id}] возвращён в список проверок.")
+            return
+
+        if lower_text.startswith("!добавить "):
+            arg = text.split(maxsplit=1)[1]
+            target_id = await resolve_user_id(arg)
+            if not target_id:
+                await message.answer("❌ Не удалось распознать пользователя.")
+                return
+            await db_conn.execute("INSERT OR IGNORE INTO extra_users (user_id) VALUES (?)", (target_id,))
+            await db_conn.commit()
+            await message.answer(f"✅ Пользователь [id{target_id}|id{target_id}] добавлен в список проверок.")
+            return
+
+        if lower_text == "!посты":
+            now_msk = datetime.datetime.now(TIMEZONE)
+            week_ago = (now_msk - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
+            cursor = await db_conn.execute(
+                "SELECT date_msk, COUNT(*) FROM collected_posts WHERE date_msk >= ? GROUP BY date_msk ORDER BY date_msk ASC",
+                (week_ago,),
+            )
+            rows = await cursor.fetchall()
+            if not rows:
+                await message.answer("За последние 7 дней публикаций не собрано.")
+                return
+            lines = [f"📅 {d}: {cnt} шт." for d, cnt in rows]
+            await message.answer("📥 Собранные публикации (посты + клипы) по дням:\n\n" + "\n".join(lines))
+            return
+
+        if lower_text == "!отчет":
+            now_msk = datetime.datetime.now(TIMEZONE)
+            days_since_monday = now_msk.weekday()
+            week_dates = [
+                (now_msk - datetime.timedelta(days=i)).strftime("%Y-%m-%d")
+                for i in range(days_since_monday, -1, -1)
+            ]
+            await generate_and_send_report("Внеочередной отчёт за текущую неделю", week_dates, peer_id)
+            return
+
+        if lower_text == "!отчет сегодня":
+            today = datetime.datetime.now(TIMEZONE).strftime("%Y-%m-%d")
+            await generate_and_send_report("Внеочередной отчёт за сегодня", [today], peer_id)
+            return
+
+        if lower_text == "!отчет 1":
+            await scheduled_report_wednesday(dest_id=peer_id)
+            return
+
+        if lower_text == "!отчет 2":
+            await scheduled_report_sunday(dest_id=peer_id)
+            return
+
+    # 3. СБОР ПОСТОВ И КЛИПОВ ИЗ РАБОЧЕГО ЧАТА (SOURCE_CHAT_PEER_ID)
     if SOURCE_CHAT_PEER_ID == 0 or peer_id != SOURCE_CHAT_PEER_ID:
         return
 
@@ -665,5 +643,5 @@ async def on_startup():
 
 
 if __name__ == "__main__":
-    bot.on_startup.append(on_startup)
-    bot.run()
+    bot.loop_wrapper.on_startup.append(on_startup())
+    bot.run_forever()
