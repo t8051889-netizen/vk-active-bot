@@ -18,6 +18,18 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from vkbottle import API, DocMessagesUploader
 from vkbottle.bot import Bot, Message
 from vkbottle.dispatch.views.bot.message import BotMessageView
+from vkbottle_types.events import GroupEventType
+
+
+@classmethod
+def _ignore_unknown_group_event(cls, value):
+    obj = str.__new__(cls, value)
+    obj._name_ = str(value).upper()
+    obj._value_ = value
+    return obj
+
+
+GroupEventType._missing_ = _ignore_unknown_group_event
 
 # ==============================================================================
 # ПАТЧ ДЛЯ VKBOTTLE: ОЧИСТКА НОВЫХ ТИПОВ РАЗМЕРОВ ФОТО ДО ВАЛИДАЦИИ PYDANTIC
